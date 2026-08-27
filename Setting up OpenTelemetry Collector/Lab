@@ -1,0 +1,863 @@
+ Setting up OpenTelemetry Collector
+Lab Objectives
+By the end of this lab, you will be able to:
+
+Install and configure the OpenTelemetry Collector on a Linux system
+Set up the Collector to receive traces, metrics, and logs from applications
+Configure exporters to send telemetry data to Prometheus and Jaeger
+Understand the OpenTelemetry Collector pipeline architecture
+Verify data flow between the Collector and observability backends
+Troubleshoot common configuration issues with the OpenTelemetry Collector
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML configuration files
+Knowledge of observability concepts (traces, metrics, logs)
+Understanding of Docker containers and basic networking concepts
+Completion of previous labs covering Prometheus and Jaeger setup
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated environment. The provided Linux machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+Task 1: Environment Setup and Prerequisites Installation
+Subtask 1.1: Update System and Install Dependencies
+First, update your system and install necessary dependencies:
+
+# Update package repositories
+sudo apt update && sudo apt upgrade -y
+
+# Install essential tools
+sudo apt install -y curl wget unzip git vim
+
+# Install Docker
+curl -fsSL https://get.docker.com -o get-docker.sh
+sudo sh get-docker.sh
+sudo usermod -aG docker $USER
+newgrp docker
+
+# Verify Docker installation
+docker --version
+Subtask 1.2: Create Working Directory Structure
+Set up a organized directory structure for the lab:
+
+# Create main lab directory
+mkdir -p ~/otel-lab
+cd ~/otel-lab
+
+# Create subdirectories for different components
+mkdir -p collector prometheus jaeger sample-app configs logs
+Subtask 1.3: Download OpenTelemetry Collector
+Download the latest OpenTelemetry Collector binary:
+
+# Download the OpenTelemetry Collector
+cd ~/otel-lab/collector
+wget https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.91.0/otelcol_0.91.0_linux_amd64.tar.gz
+
+# Extract the binary
+tar -xzf otelcol_0.91.0_linux_amd64.tar.gz
+
+# Make it executable
+chmod +x otelcol
+
+# Verify installation
+./otelcol --version
+Task 2: Configure OpenTelemetry Collector for Traces, Metrics, and Logs
+Subtask 2.1: Create Basic Collector Configuration
+Create a comprehensive configuration file for the OpenTelemetry Collector:
+
+cd ~/otel-lab/configs
+cat > otel-collector-config.yaml << 'EOF'
+receivers:
+  # OTLP receiver for traces, metrics, and logs
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+        cors:
+          allowed_origins:
+            - "*"
+  
+  # Prometheus receiver for scraping metrics
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: 'otel-collector'
+          scrape_interval: 10s
+          static_configs:
+            - targets: ['localhost:8888']
+  
+  # Filelog receiver for log files
+  filelog:
+    include: ["/tmp/app-logs/*.log"]
+    operators:
+      - type: json_parser
+        id: json_parser
+        output: extract_timestamp_parser
+      - type: time_parser
+        id: extract_timestamp_parser
+        parse_from: attributes.timestamp
+        layout: '%Y-%m-%d %H:%M:%S'
+
+processors:
+  # Batch processor for efficient data handling
+  batch:
+    timeout: 1s
+    send_batch_size: 1024
+    send_batch_max_size: 2048
+  
+  # Memory limiter to prevent OOM
+  memory_limiter:
+    limit_mib: 512
+    spike_limit_mib: 128
+    check_interval: 5s
+  
+  # Resource processor to add metadata
+  resource:
+    attributes:
+      - key: service.name
+        value: "otel-demo-service"
+        action: upsert
+      - key: service.version
+        value: "1.0.0"
+        action: upsert
+
+exporters:
+  # Jaeger exporter for traces
+  jaeger:
+    endpoint: localhost:14250
+    tls:
+      insecure: true
+  
+  # Prometheus exporter for metrics
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    namespace: "otel"
+    const_labels:
+      environment: "lab"
+  
+  # File exporter for logs
+  file:
+    path: "/tmp/otel-logs/collector-output.log"
+    rotation:
+      max_megabytes: 10
+      max_days: 3
+      max_backups: 3
+  
+  # Logging exporter for debugging
+  logging:
+    loglevel: info
+
+service:
+  pipelines:
+    # Traces pipeline
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [jaeger, logging]
+    
+    # Metrics pipeline
+    metrics:
+      receivers: [otlp, prometheus]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheus, logging]
+    
+    # Logs pipeline
+    logs:
+      receivers: [otlp, filelog]
+      processors: [memory_limiter, resource, batch]
+      exporters: [file, logging]
+  
+  extensions: [health_check, pprof]
+  telemetry:
+    logs:
+      level: "info"
+    metrics:
+      address: 0.0.0.0:8888
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+EOF
+Subtask 2.2: Create Required Directories
+Set up directories that the collector configuration references:
+
+# Create log directories
+sudo mkdir -p /tmp/app-logs /tmp/otel-logs
+sudo chmod 755 /tmp/app-logs /tmp/otel-logs
+
+# Create sample log file for testing
+cat > /tmp/app-logs/sample.log << 'EOF'
+{"timestamp": "2024-01-15 10:30:00", "level": "INFO", "message": "Application started successfully", "service": "web-server"}
+{"timestamp": "2024-01-15 10:30:15", "level": "DEBUG", "message": "Processing user request", "service": "web-server", "user_id": "12345"}
+{"timestamp": "2024-01-15 10:30:30", "level": "ERROR", "message": "Database connection failed", "service": "web-server", "error": "timeout"}
+EOF
+Subtask 2.3: Validate Configuration
+Test the collector configuration for syntax errors:
+
+cd ~/otel-lab/collector
+./otelcol --config-validate ../configs/otel-collector-config.yaml
+Task 3: Set up Prometheus Integration
+Subtask 3.1: Install and Configure Prometheus
+Set up Prometheus to scrape metrics from the OpenTelemetry Collector:
+
+cd ~/otel-lab/prometheus
+
+# Download Prometheus
+wget https://github.com/prometheus/prometheus/releases/download/v2.48.0/prometheus-2.48.0.linux-amd64.tar.gz
+tar -xzf prometheus-2.48.0.linux-amd64.tar.gz
+cd prometheus-2.48.0.linux-amd64
+
+# Create Prometheus configuration
+cat > prometheus.yml << 'EOF'
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+scrape_configs:
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  - job_name: 'otel-collector-metrics'
+    static_configs:
+      - targets: ['localhost:8889']
+    scrape_interval: 10s
+    metrics_path: '/metrics'
+
+  - job_name: 'otel-collector-internal'
+    static_configs:
+      - targets: ['localhost:8888']
+    scrape_interval: 15s
+    metrics_path: '/metrics'
+EOF
+Subtask 3.2: Start Prometheus
+Launch Prometheus in the background:
+
+# Start Prometheus
+nohup ./prometheus --config.file=prometheus.yml --storage.tsdb.path=./data --web.console.libraries=./console_libraries --web.console.templates=./consoles --web.enable-lifecycle > ../prometheus.log 2>&1 &
+
+# Check if Prometheus is running
+sleep 5
+curl -s http://localhost:9090/api/v1/status/config | head -20
+Task 4: Set up Jaeger Integration
+Subtask 4.1: Install and Configure Jaeger
+Set up Jaeger to receive traces from the OpenTelemetry Collector:
+
+cd ~/otel-lab/jaeger
+
+# Download Jaeger
+wget https://github.com/jaegertracing/jaeger/releases/download/v1.52.0/jaeger-1.52.0-linux-amd64.tar.gz
+tar -xzf jaeger-1.52.0-linux-amd64.tar.gz
+cd jaeger-1.52.0-linux-amd64
+Subtask 4.2: Start Jaeger All-in-One
+Launch Jaeger with all components:
+
+# Start Jaeger all-in-one
+nohup ./jaeger-all-in-one --collector.grpc-server.host-port=:14250 --collector.http-server.host-port=:14268 > ../jaeger.log 2>&1 &
+
+# Wait for Jaeger to start
+sleep 10
+
+# Verify Jaeger is running
+curl -s http://localhost:16686/api/services | head -10
+Task 5: Start and Test OpenTelemetry Collector
+Subtask 5.1: Launch the Collector
+Start the OpenTelemetry Collector with your configuration:
+
+cd ~/otel-lab/collector
+
+# Start the collector
+nohup ./otelcol --config=../configs/otel-collector-config.yaml > ../logs/collector.log 2>&1 &
+
+# Wait for startup
+sleep 10
+
+# Check collector health
+curl -s http://localhost:13133/
+Subtask 5.2: Verify Collector Status
+Check that all components are running correctly:
+
+# Check collector metrics endpoint
+curl -s http://localhost:8888/metrics | grep otelcol
+
+# Check Prometheus metrics endpoint
+curl -s http://localhost:8889/metrics | head -20
+
+# View collector logs
+tail -20 ~/otel-lab/logs/collector.log
+Task 6: Create and Deploy Sample Application
+Subtask 6.1: Create Sample Telemetry Generator
+Create a simple application that generates telemetry data:
+
+cd ~/otel-lab/sample-app
+
+# Create a Python telemetry generator
+cat > telemetry_generator.py << 'EOF'
+#!/usr/bin/env python3
+import json
+import time
+import random
+import requests
+from datetime import datetime
+
+def generate_trace_data():
+    """Generate sample trace data"""
+    trace_data = {
+        "resourceSpans": [{
+            "resource": {
+                "attributes": [{
+                    "key": "service.name",
+                    "value": {"stringValue": "sample-web-service"}
+                }, {
+                    "key": "service.version",
+                    "value": {"stringValue": "1.2.3"}
+                }]
+            },
+            "instrumentationLibrarySpans": [{
+                "instrumentationLibrary": {
+                    "name": "sample-tracer",
+                    "version": "1.0.0"
+                },
+                "spans": [{
+                    "traceId": f"{random.randint(1, 2**64):016x}{random.randint(1, 2**64):016x}",
+                    "spanId": f"{random.randint(1, 2**64):016x}",
+                    "name": "HTTP GET /api/users",
+                    "kind": 3,
+                    "startTimeUnixNano": int(time.time() * 1e9),
+                    "endTimeUnixNano": int((time.time() + random.uniform(0.1, 2.0)) * 1e9),
+                    "attributes": [{
+                        "key": "http.method",
+                        "value": {"stringValue": "GET"}
+                    }, {
+                        "key": "http.url",
+                        "value": {"stringValue": "http://localhost:8080/api/users"}
+                    }, {
+                        "key": "http.status_code",
+                        "value": {"intValue": random.choice([200, 201, 400, 404, 500])}
+                    }]
+                }]
+            }]
+        }]
+    }
+    return trace_data
+
+def generate_metrics_data():
+    """Generate sample metrics data"""
+    metrics_data = {
+        "resourceMetrics": [{
+            "resource": {
+                "attributes": [{
+                    "key": "service.name",
+                    "value": {"stringValue": "sample-web-service"}
+                }]
+            },
+            "instrumentationLibraryMetrics": [{
+                "instrumentationLibrary": {
+                    "name": "sample-metrics",
+                    "version": "1.0.0"
+                },
+                "metrics": [{
+                    "name": "http_requests_total",
+                    "description": "Total number of HTTP requests",
+                    "unit": "1",
+                    "sum": {
+                        "dataPoints": [{
+                            "attributes": [{
+                                "key": "method",
+                                "value": {"stringValue": "GET"}
+                            }, {
+                                "key": "status",
+                                "value": {"stringValue": "200"}
+                            }],
+                            "timeUnixNano": int(time.time() * 1e9),
+                            "asInt": random.randint(100, 1000)
+                        }],
+                        "aggregationTemporality": 2,
+                        "isMonotonic": True
+                    }
+                }]
+            }]
+        }]
+    }
+    return metrics_data
+
+def generate_logs_data():
+    """Generate sample log data"""
+    logs_data = {
+        "resourceLogs": [{
+            "resource": {
+                "attributes": [{
+                    "key": "service.name",
+                    "value": {"stringValue": "sample-web-service"}
+                }]
+            },
+            "instrumentationLibraryLogs": [{
+                "instrumentationLibrary": {
+                    "name": "sample-logger",
+                    "version": "1.0.0"
+                },
+                "logs": [{
+                    "timeUnixNano": int(time.time() * 1e9),
+                    "severityNumber": random.choice([9, 13, 17]),  # INFO, WARN, ERROR
+                    "severityText": random.choice(["INFO", "WARN", "ERROR"]),
+                    "body": {
+                        "stringValue": f"Sample log message at {datetime.now().isoformat()}"
+                    },
+                    "attributes": [{
+                        "key": "component",
+                        "value": {"stringValue": "web-handler"}
+                    }]
+                }]
+            }]
+        }]
+    }
+    return logs_data
+
+def send_telemetry():
+    """Send telemetry data to OpenTelemetry Collector"""
+    collector_url = "http://localhost:4318/v1"
+    
+    try:
+        # Send traces
+        trace_response = requests.post(
+            f"{collector_url}/traces",
+            json=generate_trace_data(),
+            headers={"Content-Type": "application/json"}
+        )
+        print(f"Traces sent: {trace_response.status_code}")
+        
+        # Send metrics
+        metrics_response = requests.post(
+            f"{collector_url}/metrics",
+            json=generate_metrics_data(),
+            headers={"Content-Type": "application/json"}
+        )
+        print(f"Metrics sent: {metrics_response.status_code}")
+        
+        # Send logs
+        logs_response = requests.post(
+            f"{collector_url}/logs",
+            json=generate_logs_data(),
+            headers={"Content-Type": "application/json"}
+        )
+        print(f"Logs sent: {logs_response.status_code}")
+        
+    except Exception as e:
+        print(f"Error sending telemetry: {e}")
+
+if __name__ == "__main__":
+    print("Starting telemetry generator...")
+    for i in range(10):
+        print(f"Sending batch {i+1}/10")
+        send_telemetry()
+        
+        # Generate additional log file entries
+        log_entry = {
+            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "level": random.choice(["INFO", "WARN", "ERROR"]),
+            "message": f"Generated log entry {i+1}",
+            "service": "telemetry-generator"
+        }
+        
+        with open("/tmp/app-logs/generated.log", "a") as f:
+            f.write(json.dumps(log_entry) + "\n")
+        
+        time.sleep(2)
+    
+    print("Telemetry generation complete!")
+EOF
+
+# Make the script executable
+chmod +x telemetry_generator.py
+Subtask 6.2: Install Python Dependencies and Run Generator
+Install required Python packages and run the telemetry generator:
+
+# Install Python and pip if not available
+sudo apt install -y python3 python3-pip
+
+# Install required Python packages
+pip3 install requests
+
+# Run the telemetry generator
+python3 telemetry_generator.py
+Task 7: Verify Data Flow and Integration
+Subtask 7.1: Check Traces in Jaeger
+Verify that traces are being received by Jaeger:
+
+# Check Jaeger services
+curl -s "http://localhost:16686/api/services" | python3 -m json.tool
+
+# Search for traces
+curl -s "http://localhost:16686/api/traces?service=sample-web-service&limit=10" | python3 -m json.tool | head -50
+Subtask 7.2: Check Metrics in Prometheus
+Verify that metrics are being scraped by Prometheus:
+
+# Query Prometheus for OpenTelemetry metrics
+curl -s "http://localhost:9090/api/v1/query?query=otel_http_requests_total" | python3 -m json.tool
+
+# Check collector internal metrics
+curl -s "http://localhost:9090/api/v1/query?query=otelcol_receiver_accepted_spans_total" | python3 -m json.tool
+Subtask 7.3: Check Logs Output
+Verify that logs are being processed correctly:
+
+# Check file exporter output
+cat /tmp/otel-logs/collector-output.log | tail -20
+
+# Check collector processing logs
+tail -30 ~/otel-lab/logs/collector.log | grep -E "(traces|metrics|logs)"
+Task 8: Advanced Configuration and Monitoring
+Subtask 8.1: Add Custom Processors
+Enhance the collector configuration with additional processors:
+
+cd ~/otel-lab/configs
+
+# Create enhanced configuration
+cat > otel-collector-enhanced.yaml << 'EOF'
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  
+  prometheus:
+    config:
+      scrape_configs:
+        - job_name: 'otel-collector'
+          scrape_interval: 10s
+          static_configs:
+            - targets: ['localhost:8888']
+
+processors:
+  batch:
+    timeout: 1s
+    send_batch_size: 1024
+  
+  memory_limiter:
+    limit_mib: 512
+  
+  resource:
+    attributes:
+      - key: environment
+        value: "production"
+        action: upsert
+      - key: region
+        value: "us-east-1"
+        action: upsert
+  
+  # Add span processor for traces
+  span:
+    name:
+      to_attributes:
+        rules:
+          - ^\/api\/v1\/(?P<version>\d+)\/(?P<resource>.*)$
+      from_attributes: ["http.target"]
+  
+  # Add attributes processor
+  attributes:
+    actions:
+      - key: sensitive_data
+        action: delete
+      - key: user_id
+        action: hash
+
+exporters:
+  jaeger:
+    endpoint: localhost:14250
+    tls:
+      insecure: true
+  
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    namespace: "otel"
+    const_labels:
+      environment: "lab"
+      version: "enhanced"
+  
+  file:
+    path: "/tmp/otel-logs/enhanced-output.log"
+  
+  logging:
+    loglevel: debug
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, span, attributes, batch]
+      exporters: [jaeger, logging]
+    
+    metrics:
+      receivers: [otlp, prometheus]
+      processors: [memory_limiter, resource, batch]
+      exporters: [prometheus, logging]
+    
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, resource, batch]
+      exporters: [file, logging]
+  
+  extensions: [health_check, pprof, zpages]
+  telemetry:
+    logs:
+      level: "debug"
+    metrics:
+      address: 0.0.0.0:8888
+
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+  pprof:
+    endpoint: 0.0.0.0:1777
+  zpages:
+    endpoint: 0.0.0.0:55679
+EOF
+Subtask 8.2: Test Enhanced Configuration
+Restart the collector with the enhanced configuration:
+
+# Stop current collector
+pkill otelcol
+
+# Start with enhanced config
+cd ~/otel-lab/collector
+nohup ./otelcol --config=../configs/otel-collector-enhanced.yaml > ../logs/collector-enhanced.log 2>&1 &
+
+# Wait for startup
+sleep 10
+
+# Check zpages extension
+curl -s http://localhost:55679/debug/tracez | head -20
+Task 9: Performance Monitoring and Troubleshooting
+Subtask 9.1: Monitor Collector Performance
+Set up monitoring for the collector itself:
+
+# Check collector internal metrics
+curl -s http://localhost:8888/metrics | grep -E "(otelcol_processor|otelcol_receiver|otelcol_exporter)" | head -20
+
+# Monitor memory usage
+curl -s http://localhost:8888/metrics | grep memory
+
+# Check processing rates
+curl -s http://localhost:8888/metrics | grep rate
+Subtask 9.2: Create Monitoring Dashboard Data
+Generate a simple monitoring script:
+
+cd ~/otel-lab/sample-app
+
+cat > monitor_collector.sh << 'EOF'
+#!/bin/bash
+
+echo "OpenTelemetry Collector Monitoring Report"
+echo "========================================"
+echo "Timestamp: $(date)"
+echo ""
+
+echo "Health Check:"
+health_status=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:13133/)
+echo "Health endpoint status: $health_status"
+echo ""
+
+echo "Receiver Statistics:"
+curl -s http://localhost:8888/metrics | grep "otelcol_receiver_accepted" | head -5
+echo ""
+
+echo "Processor Statistics:"
+curl -s http://localhost:8888/metrics | grep "otelcol_processor_batch" | head -5
+echo ""
+
+echo "Exporter Statistics:"
+curl -s http://localhost:8888/metrics | grep "otelcol_exporter" | head -5
+echo ""
+
+echo "Memory Usage:"
+curl -s http://localhost:8888/metrics | grep "process_resident_memory_bytes"
+echo ""
+
+echo "Recent Log Entries:"
+tail -10 ~/otel-lab/logs/collector-enhanced.log
+EOF
+
+chmod +x monitor_collector.sh
+./monitor_collector.sh
+Task 10: Validation and Testing
+Subtask 10.1: Comprehensive System Test
+Run a comprehensive test to validate all components:
+
+cd ~/otel-lab/sample-app
+
+# Create comprehensive test script
+cat > comprehensive_test.py << 'EOF'
+#!/usr/bin/env python3
+import requests
+import json
+import time
+
+def test_collector_health():
+    """Test collector health endpoint"""
+    try:
+        response = requests.get("http://localhost:13133/")
+        return response.status_code == 200
+    except:
+        return False
+
+def test_prometheus_integration():
+    """Test Prometheus integration"""
+    try:
+        response = requests.get("http://localhost:9090/api/v1/query?query=up")
+        return response.status_code == 200
+    except:
+        return False
+
+def test_jaeger_integration():
+    """Test Jaeger integration"""
+    try:
+        response = requests.get("http://localhost:16686/api/services")
+        return response.status_code == 200
+    except:
+        return False
+
+def test_telemetry_endpoints():
+    """Test telemetry endpoints"""
+    endpoints = [
+        "http://localhost:4318/v1/traces",
+        "http://localhost:4318/v1/metrics", 
+        "http://localhost:4318/v1/logs"
+    ]
+    
+    results = {}
+    for endpoint in endpoints:
+        try:
+            # Send minimal test data
+            test_data = {"test": "data"}
+            response = requests.post(endpoint, json=test_data, timeout=5)
+            results[endpoint] = response.status_code
+        except Exception as e:
+            results[endpoint] = f"Error: {e}"
+    
+    return results
+
+if __name__ == "__main__":
+    print("Running Comprehensive OpenTelemetry Stack Test")
+    print("=" * 50)
+    
+    # Test collector health
+    print("1. Testing Collector Health...")
+    collector_healthy = test_collector_health()
+    print(f"   Collector Health: {'PASS' if collector_healthy else 'FAIL'}")
+    
+    # Test Prometheus
+    print("2. Testing Prometheus Integration...")
+    prometheus_ok = test_prometheus_integration()
+    print(f"   Prometheus Integration: {'PASS' if prometheus_ok else 'FAIL'}")
+    
+    # Test Jaeger
+    print("3. Testing Jaeger Integration...")
+    jaeger_ok = test_jaeger_integration()
+    print(f"   Jaeger Integration: {'PASS' if jaeger_ok else 'FAIL'}")
+    
+    # Test telemetry endpoints
+    print("4. Testing Telemetry Endpoints...")
+    endpoint_results = test_telemetry_endpoints()
+    for endpoint, result in endpoint_results.items():
+        endpoint_name = endpoint.split('/')[-1]
+        status = "PASS" if isinstance(result, int) and result < 500 else "FAIL"
+        print(f"   {endpoint_name.capitalize()} endpoint: {status} ({result})")
+    
+    print("\nTest Summary:")
+    total_tests = 4 + len(endpoint_results)
+    passed_tests = sum([
+        collector_healthy,
+        prometheus_ok,
+        jaeger_ok,
+        sum(1 for r in endpoint_results.values() if isinstance(r, int) and r < 500)
+    ])
+    
+    print(f"Passed: {passed_tests}/{total_tests}")
+    print(f"Success Rate: {(passed_tests/total_tests)*100:.1f}%")
+EOF
+
+chmod +x comprehensive_test.py
+python3 comprehensive_test.py
+Subtask 10.2: Generate Final Test Data
+Create a final burst of telemetry data to verify everything is working:
+
+# Run the telemetry generator one more time
+python3 telemetry_generator.py
+
+# Wait for processing
+sleep 10
+
+# Check final results
+echo "Final Verification:"
+echo "=================="
+
+echo "Jaeger Services:"
+curl -s "http://localhost:16686/api/services" | python3 -m json.tool
+
+echo -e "\nPrometheus Targets:"
+curl -s "http://localhost:9090/api/v1/targets" | python3 -m json.tool | grep -A 5 -B 5 "otel"
+
+echo -e "\nLog Files Created:"
+ls -la /tmp/otel-logs/
+ls -la /tmp/app-logs/
+Troubleshooting Common Issues
+Issue 1: Collector Won't Start
+Symptoms: Collector fails to start or exits immediately
+
+Solutions:
+
+# Check configuration syntax
+./otelcol --config-validate ../configs/otel-collector-config.yaml
+
+# Check for port conflicts
+netstat -tulpn | grep -E "(4317|4318|8888|8889)"
+
+# Review error logs
+tail -50 ~/otel-lab/logs/collector.log
+Issue 2: No Data in Jaeger
+Symptoms: Jaeger UI shows no traces
+
+Solutions:
+
+# Verify Jaeger is receiving data
+curl -s http://localhost:14268/api/traces
+
+# Check collector trace pipeline
+curl -s http://localhost:8888/metrics | grep traces
+
+# Verify OTLP receiver is working
+curl -s http://localhost:4318/v1/traces -d '{"test":"data"}'
+Issue 3: Prometheus Not Scraping Metrics
+Symptoms: No OpenTelemetry metrics in Prometheus
+
+Solutions:
+
+# Check Prometheus targets
+curl -s http://localhost:9090/api/v1/targets
+
+# Verify collector metrics endpoint
+curl -s http://localhost:8889/metrics
+
+# Check Prometheus configuration
+cat ~/otel-lab/prometheus/prometheus-2.48.0.linux-amd64/prometheus.yml
+Conclusion
+In this comprehensive lab, you have successfully:
+
+Installed and configured the OpenTelemetry Collector with support for traces, metrics, and logs
+Set up integration with Prometheus for metrics collection and Jaeger for distributed tracing
+Created a complete observability pipeline that processes telemetry data from multiple sources
+Implemented advanced processing with custom processors for data enrichment and filtering
+Established monitoring for the collector itself to ensure reliable operation
+Validated the entire system with comprehensive testing and verification procedures
+The OpenTelemetry Collector serves as a crucial component in modern observability architectures, providing vendor-neutral telemetry data processing and routing. By mastering its configuration and integration with popular observability tools like Prometheus and Jaeger, you have built a foundation for implementing robust monitoring solutions in production environments.
+
+This setup demonstrates the power of the OpenTelemetry ecosystem in creating unified observability platforms that can handle traces, metrics, and logs from diverse sources while maintaining flexibility in data export and processing. The skills learned in this lab are directly applicable to real-world scenarios where organizations need to implement comprehensive monitoring and observability solutions.
