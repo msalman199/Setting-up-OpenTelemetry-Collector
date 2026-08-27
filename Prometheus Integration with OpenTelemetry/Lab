@@ -1,0 +1,426 @@
+ Prometheus Integration with OpenTelemetry
+Learning Objectives
+By the end of this lab, you will be able to:
+
+Understand the integration between OpenTelemetry and Prometheus
+Set up and configure OpenTelemetry Collector to export metrics to Prometheus
+Configure Prometheus to scrape metrics from OpenTelemetry Collector
+Verify metrics collection and visualization in Prometheus
+Troubleshoot common integration issues between OpenTelemetry and Prometheus
+Prerequisites
+Before starting this lab, you should have:
+
+Basic understanding of Linux command line operations
+Familiarity with YAML configuration files
+Basic knowledge of monitoring concepts and metrics
+Understanding of HTTP protocols and ports
+Previous experience with OpenTelemetry concepts from earlier labs
+Lab Environment
+Al Nafi provides Linux-based cloud machines for this lab. Simply click Start Lab to access your dedicated Linux machine. The provided machine is bare metal with no pre-installed tools, so you will install all required components during the lab exercises.
+
+All tasks in this lab will be performed on a single Linux machine. No additional virtual machines or remote hosts are required.
+
+Task 1: Set up OpenTelemetry Collector to Push Metrics to Prometheus
+Subtask 1.1: Install Required Dependencies
+First, let's install the necessary tools and dependencies on your Linux machine.
+
+Step 1: Update the system package manager
+
+sudo apt update && sudo apt upgrade -y
+Step 2: Install essential tools
+
+sudo apt install -y curl wget tar gzip
+Step 3: Install Go programming language (required for building some components)
+
+wget https://go.dev/dl/go1.21.5.linux-amd64.tar.gz
+sudo tar -C /usr/local -xzf go1.21.5.linux-amd64.tar.gz
+echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc
+source ~/.bashrc
+Step 4: Verify Go installation
+
+go version
+Subtask 1.2: Download and Install OpenTelemetry Collector
+Step 1: Create a working directory for the lab
+
+mkdir -p ~/otel-prometheus-lab
+cd ~/otel-prometheus-lab
+Step 2: Download OpenTelemetry Collector Contrib (includes Prometheus exporters)
+
+wget https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.91.0/otelcol-contrib_0.91.0_linux_amd64.tar.gz
+Step 3: Extract the collector
+
+tar -xzf otelcol-contrib_0.91.0_linux_amd64.tar.gz
+Step 4: Make the collector executable
+
+chmod +x otelcol-contrib
+Step 5: Verify the installation
+
+./otelcol-contrib --version
+Subtask 1.3: Configure OpenTelemetry Collector for Prometheus Integration
+Step 1: Create the OpenTelemetry Collector configuration file
+
+cat > otel-collector-config.yaml << 'EOF'
+receivers:
+  # OTLP receiver for receiving metrics from applications
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  
+  # Host metrics receiver to collect system metrics
+  hostmetrics:
+    collection_interval: 30s
+    scrapers:
+      cpu:
+        metrics:
+          system.cpu.utilization:
+            enabled: true
+      memory:
+        metrics:
+          system.memory.utilization:
+            enabled: true
+      disk:
+      filesystem:
+      network:
+
+processors:
+  # Batch processor to improve performance
+  batch:
+    timeout: 1s
+    send_batch_size: 1024
+  
+  # Memory limiter to prevent OOM
+  memory_limiter:
+    limit_mib: 256
+
+exporters:
+  # Prometheus exporter - exposes metrics for Prometheus to scrape
+  prometheus:
+    endpoint: "0.0.0.0:8889"
+    namespace: "otel"
+    const_labels:
+      environment: "lab"
+    
+  # Logging exporter for debugging
+  logging:
+    loglevel: info
+
+service:
+  pipelines:
+    metrics:
+      receivers: [otlp, hostmetrics]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus, logging]
+  
+  extensions: []
+EOF
+Step 2: Validate the configuration file
+
+./otelcol-contrib --config-file=otel-collector-config.yaml --dry-run
+Subtask 1.4: Start OpenTelemetry Collector
+Step 1: Start the OpenTelemetry Collector in the background
+
+nohup ./otelcol-contrib --config-file=otel-collector-config.yaml > otel-collector.log 2>&1 &
+Step 2: Check if the collector is running
+
+ps aux | grep otelcol-contrib
+Step 3: Verify the Prometheus metrics endpoint is accessible
+
+curl http://localhost:8889/metrics
+You should see metrics in Prometheus format being exposed by the collector.
+
+Step 4: Check the collector logs for any issues
+
+tail -f otel-collector.log
+Press Ctrl+C to stop viewing the logs.
+
+Task 2: Verify Metrics Collection in Prometheus
+Subtask 2.1: Install and Configure Prometheus
+Step 1: Download Prometheus
+
+wget https://github.com/prometheus/prometheus/releases/download/v2.48.0/prometheus-2.48.0.linux-amd64.tar.gz
+Step 2: Extract Prometheus
+
+tar -xzf prometheus-2.48.0.linux-amd64.tar.gz
+cd prometheus-2.48.0.linux-amd64
+Step 3: Create Prometheus configuration to scrape OpenTelemetry Collector
+
+cat > prometheus.yml << 'EOF'
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  # - "first_rules.yml"
+  # - "second_rules.yml"
+
+scrape_configs:
+  # Scrape Prometheus itself
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']
+
+  # Scrape OpenTelemetry Collector metrics
+  - job_name: 'otel-collector'
+    static_configs:
+      - targets: ['localhost:8889']
+    scrape_interval: 30s
+    metrics_path: '/metrics'
+EOF
+Step 4: Start Prometheus
+
+nohup ./prometheus --config.file=prometheus.yml --storage.tsdb.path=./data --web.console.libraries=./console_libraries --web.console.templates=./consoles --web.enable-lifecycle > prometheus.log 2>&1 &
+Step 5: Verify Prometheus is running
+
+ps aux | grep prometheus
+Step 6: Check if Prometheus web interface is accessible
+
+curl http://localhost:9090
+Subtask 2.2: Verify Metrics Collection
+Step 1: Access Prometheus web interface (if you have a browser available)
+
+Open your web browser and navigate to:
+
+http://localhost:9090
+Step 2: Use curl to query Prometheus API for available metrics
+
+curl -s "http://localhost:9090/api/v1/label/__name__/values" | grep -o '"otel_[^"]*"' | head -10
+Step 3: Query specific OpenTelemetry metrics
+
+# Query CPU utilization metrics
+curl -s "http://localhost:9090/api/v1/query?query=otel_system_cpu_utilization" | python3 -m json.tool
+Step 4: Check targets status in Prometheus
+
+curl -s "http://localhost:9090/api/v1/targets" | python3 -m json.tool
+Step 5: Verify that OpenTelemetry Collector target is UP
+
+curl -s "http://localhost:9090/api/v1/targets" | grep -A 5 -B 5 "otel-collector"
+Subtask 2.3: Generate Sample Application Metrics
+To better demonstrate the integration, let's create a simple application that sends metrics to OpenTelemetry Collector.
+
+Step 1: Create a simple Python application that generates metrics
+
+cd ~/otel-prometheus-lab
+Step 2: Install Python and pip
+
+sudo apt install -y python3 python3-pip
+Step 3: Install OpenTelemetry Python packages
+
+pip3 install opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-grpc
+Step 4: Create a sample application
+
+cat > sample_app.py << 'EOF'
+#!/usr/bin/env python3
+
+import time
+import random
+from opentelemetry import metrics
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
+
+# Configure the OTLP exporter
+otlp_exporter = OTLPMetricExporter(
+    endpoint="http://localhost:4317",
+    insecure=True
+)
+
+# Create a metric reader
+reader = PeriodicExportingMetricReader(
+    exporter=otlp_exporter,
+    export_interval_millis=10000  # Export every 10 seconds
+)
+
+# Set up the meter provider
+metrics.set_meter_provider(MeterProvider(metric_readers=[reader]))
+
+# Get a meter
+meter = metrics.get_meter("sample-app", "1.0.0")
+
+# Create metrics
+request_counter = meter.create_counter(
+    name="http_requests_total",
+    description="Total number of HTTP requests",
+    unit="1"
+)
+
+response_time_histogram = meter.create_histogram(
+    name="http_request_duration_seconds",
+    description="HTTP request duration in seconds",
+    unit="s"
+)
+
+active_connections_gauge = meter.create_up_down_counter(
+    name="active_connections",
+    description="Number of active connections",
+    unit="1"
+)
+
+def simulate_web_traffic():
+    """Simulate web application traffic"""
+    print("Starting sample application - generating metrics...")
+    
+    active_connections = 0
+    
+    while True:
+        # Simulate HTTP requests
+        status_codes = ["200", "404", "500", "301"]
+        methods = ["GET", "POST", "PUT", "DELETE"]
+        
+        status = random.choice(status_codes)
+        method = random.choice(methods)
+        
+        # Increment request counter
+        request_counter.add(1, {"status_code": status, "method": method})
+        
+        # Record response time
+        response_time = random.uniform(0.1, 2.0)
+        response_time_histogram.record(response_time, {"status_code": status})
+        
+        # Update active connections
+        connection_change = random.choice([-1, 0, 1, 1])  # Bias towards increasing
+        active_connections = max(0, active_connections + connection_change)
+        active_connections_gauge.add(connection_change)
+        
+        print(f"Generated metrics: {method} request with {status} status, "
+              f"response time: {response_time:.2f}s, active connections: {active_connections}")
+        
+        # Wait before next iteration
+        time.sleep(random.uniform(1, 3))
+
+if __name__ == "__main__":
+    try:
+        simulate_web_traffic()
+    except KeyboardInterrupt:
+        print("\nStopping sample application...")
+EOF
+Step 5: Make the script executable and run it
+
+chmod +x sample_app.py
+nohup python3 sample_app.py > sample_app.log 2>&1 &
+Step 6: Check if the application is running
+
+ps aux | grep sample_app.py
+Step 7: Monitor the application logs
+
+tail -f sample_app.log
+Press Ctrl+C to stop viewing the logs.
+
+Subtask 2.4: Verify Application Metrics in Prometheus
+Step 1: Wait for metrics to be collected (about 30 seconds)
+
+sleep 30
+Step 2: Query for application-specific metrics
+
+# Query HTTP request metrics
+curl -s "http://localhost:9090/api/v1/query?query=otel_http_requests_total" | python3 -m json.tool
+Step 3: Query response time metrics
+
+curl -s "http://localhost:9090/api/v1/query?query=otel_http_request_duration_seconds_bucket" | python3 -m json.tool
+Step 4: List all available OpenTelemetry metrics
+
+curl -s "http://localhost:9090/api/v1/label/__name__/values" | python3 -c "
+import sys, json
+data = json.load(sys.stdin)
+otel_metrics = [m for m in data['data'] if m.startswith('otel_')]
+for metric in sorted(otel_metrics):
+    print(metric)
+"
+Step 5: Check the OpenTelemetry Collector logs to verify metric processing
+
+cd ~/otel-prometheus-lab
+tail -20 otel-collector.log
+Troubleshooting Common Issues
+Issue 1: OpenTelemetry Collector Not Starting
+Symptoms: Collector process not found or exits immediately
+
+Solution:
+
+# Check the configuration file syntax
+./otelcol-contrib --config-file=otel-collector-config.yaml --dry-run
+
+# Check for port conflicts
+netstat -tulpn | grep -E ':(4317|4318|8889)'
+
+# Review logs for specific errors
+cat otel-collector.log
+Issue 2: Prometheus Cannot Scrape Metrics
+Symptoms: Target shows as DOWN in Prometheus
+
+Solution:
+
+# Verify OpenTelemetry Collector metrics endpoint
+curl http://localhost:8889/metrics
+
+# Check if Prometheus can reach the endpoint
+curl -v http://localhost:8889/metrics
+
+# Verify Prometheus configuration
+cd prometheus-2.48.0.linux-amd64
+cat prometheus.yml
+Issue 3: No Application Metrics Visible
+Symptoms: Only system metrics visible, no custom application metrics
+
+Solution:
+
+# Check if sample application is running
+ps aux | grep sample_app.py
+
+# Verify OTLP endpoint connectivity
+curl -v http://localhost:4317
+
+# Check OpenTelemetry Collector logs for OTLP receiver
+grep -i otlp otel-collector.log
+Issue 4: High Memory Usage
+Symptoms: System running out of memory
+
+Solution:
+
+# Stop unnecessary processes
+pkill -f sample_app.py
+
+# Restart collector with lower memory limits
+pkill -f otelcol-contrib
+# Edit memory_limiter in config to lower value
+./otelcol-contrib --config-file=otel-collector-config.yaml &
+Lab Verification Checklist
+Before concluding the lab, verify the following:
+
+ OpenTelemetry Collector is running and accessible on port 8889
+ Prometheus is running and accessible on port 9090
+ Prometheus can successfully scrape metrics from OpenTelemetry Collector
+ System metrics (CPU, memory, disk) are visible in Prometheus
+ Application metrics from the sample app are visible in Prometheus
+ All services are properly configured and logging appropriately
+Cleanup Instructions
+When you're finished with the lab, clean up the processes:
+
+# Stop all running processes
+pkill -f otelcol-contrib
+pkill -f prometheus
+pkill -f sample_app.py
+
+# Remove downloaded files (optional)
+cd ~
+rm -rf otel-prometheus-lab
+rm -rf prometheus-2.48.0.linux-amd64
+Conclusion
+In this lab, you successfully integrated OpenTelemetry with Prometheus to create a comprehensive metrics collection and storage solution. You accomplished the following key tasks:
+
+What You Learned:
+
+How to configure OpenTelemetry Collector to export metrics in Prometheus format
+How to set up Prometheus to scrape metrics from OpenTelemetry Collector
+How to generate and collect both system and application metrics
+How to verify the complete metrics pipeline from collection to storage
+Why This Matters: This integration is crucial in modern observability stacks because it combines the flexibility and vendor-neutral approach of OpenTelemetry with the powerful storage and querying capabilities of Prometheus. This setup allows organizations to:
+
+Collect metrics from diverse sources using OpenTelemetry's extensive ecosystem
+Store and query metrics efficiently using Prometheus's time-series database
+Maintain observability standards while avoiding vendor lock-in
+Scale metrics collection across distributed systems
+Real-World Applications: The skills you've developed in this lab are directly applicable to production environments where you need to monitor microservices, containerized applications, and distributed systems. This integration pattern is commonly used in Kubernetes environments, cloud-native applications, and enterprise monitoring solutions.
+
+You now have hands-on experience with a production-ready observability stack that can be extended with additional components like Grafana for visualization and AlertManager for alerting, forming a complete monitoring solution.
